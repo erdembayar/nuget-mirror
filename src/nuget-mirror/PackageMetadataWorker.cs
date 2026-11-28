@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -15,6 +16,11 @@ namespace Mirror
 {
     public class PackageMetadataWorker
     {
+        private const int MaxPackageIdLength = 100;
+        private const int MaxMetadataFileNameBytes = 255;
+        private const string MetadataFileExtension = ".json";
+        private const string UnsafeFileNameCharacters = "\"<>|:*?\\/";
+
         private readonly NuGetClientFactory _factory;
         private readonly JsonSerializer _json;
         private readonly IOptionsSnapshot<MirrorOptions> _options;
@@ -43,7 +49,6 @@ namespace Mirror
             var pathComparison = Path.DirectorySeparatorChar == '\\'
                 ? StringComparison.OrdinalIgnoreCase
                 : StringComparison.Ordinal;
-            var invalidFileNameChars = Path.GetInvalidFileNameChars();
 
             _logger.LogInformation(
                 "Indexing package metadata to path {MetadataPath} using {ConsumerWorkers} workers...",
@@ -62,20 +67,50 @@ namespace Mirror
                     {
                         while (packageIdReader.TryRead(out var packageId))
                         {
-                            if (string.IsNullOrEmpty(packageId)
-                                || packageId.IndexOfAny(invalidFileNameChars) >= 0
-                                || packageId.Contains('/')
-                                || packageId.Contains('\\'))
+                            if (string.IsNullOrEmpty(packageId))
                             {
-                                _logger.LogWarning("Skipping a package ID with unsafe filename characters.");
+                                LogSkippedPackage(packageId, "the ID is empty");
                                 continue;
                             }
 
-                            var path = Path.GetFullPath(
-                                Path.Combine(metadataPath, packageId.ToLowerInvariant() + ".json"));
+                            if (packageId.Length > MaxPackageIdLength)
+                            {
+                                LogSkippedPackage(packageId, "the ID exceeds 100 characters");
+                                continue;
+                            }
+
+                            if (HasUnsafeFileNameCharacters(packageId))
+                            {
+                                LogSkippedPackage(packageId, "the ID contains unsafe filename characters");
+                                continue;
+                            }
+
+                            var normalizedPackageId = packageId.ToLowerInvariant();
+                            if (Encoding.UTF8.GetByteCount(normalizedPackageId) + MetadataFileExtension.Length
+                                > MaxMetadataFileNameBytes)
+                            {
+                                LogSkippedPackage(packageId, "the metadata filename exceeds 255 UTF-8 bytes");
+                                continue;
+                            }
+
+                            string path;
+                            try
+                            {
+                                path = Path.GetFullPath(
+                                    Path.Combine(metadataPath, normalizedPackageId + MetadataFileExtension));
+                            }
+                            catch (Exception e) when (
+                                e is ArgumentException
+                                || e is NotSupportedException
+                                || e is PathTooLongException)
+                            {
+                                LogSkippedPackage(packageId, "the metadata path is invalid");
+                                continue;
+                            }
+
                             if (!path.StartsWith(metadataPathPrefix, pathComparison))
                             {
-                                _logger.LogWarning("Skipping a package ID that resolves outside the metadata path.");
+                                LogSkippedPackage(packageId, "the metadata path resolves outside the output directory");
                                 continue;
                             }
 
@@ -110,6 +145,41 @@ namespace Mirror
             await Task.WhenAll(tasks);
 
             _logger.LogInformation("Done processing package metadata.");
+        }
+
+        private static bool HasUnsafeFileNameCharacters(string packageId)
+        {
+            foreach (var character in packageId)
+            {
+                if (character < ' ' || UnsafeFileNameCharacters.IndexOf(character) >= 0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static string GetPackageIdForLog(string packageId)
+        {
+            if (packageId == null)
+            {
+                return "<null>";
+            }
+
+            var value = packageId.Length <= MaxPackageIdLength
+                ? packageId
+                : packageId.Substring(0, MaxPackageIdLength) + "...";
+
+            return JsonConvert.ToString(value);
+        }
+
+        private void LogSkippedPackage(string packageId, string reason)
+        {
+            _logger.LogWarning(
+                "Skipping package ID {PackageId}: {Reason}.",
+                GetPackageIdForLog(packageId),
+                reason);
         }
 
         private async Task<RegistrationIndexResponse> GetInlinedRegistrationIndexOrNullAsync(
