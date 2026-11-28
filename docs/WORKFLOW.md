@@ -4,7 +4,7 @@
 |---|---|
 | Document set | NuGet Mirror architecture documentation |
 | Status | Ready for review |
-| Revision | 4 |
+| Revision | 6 |
 | Revision date | 2026-11-27 |
 | Inspected source baseline | `2d7bb4546c0b1b5cfafcbdf1cf1792d8a3a2408a` |
 
@@ -35,6 +35,40 @@ See [Configuration and operator contract](DESIGN.md#configuration-and-operator-c
 for repository configuration values and class defaults. Whether the copied
 `appsettings.json` is loaded depends on the host content root and is unverified.
 
+## Where catalog leaves come from
+
+The service index is a directory of APIs, not the catalog itself. BaGet discovers
+`Catalog/3.0.0` in its `resources[]`, currently
+`https://api.nuget.org/v3/catalog0/index.json`. The producer calls `GetIndexAsync`,
+selects pages from the catalog index's `items[]`, then calls
+`GetPageAsync(pageItem.CatalogPageUrl)` for each selected page.
+([Program.cs:79-87](../src/nuget-mirror/Program.cs#L79-L87),
+[CatalogLeafItemProducer.cs:36-46](../src/nuget-mirror/CatalogLeafItemProducer.cs#L36-L46),
+[CatalogLeafItemProducer.cs:74-88](../src/nuget-mirror/CatalogLeafItemProducer.cs#L74-L88),
+[live service index](https://api.nuget.org/v3/index.json))
+
+| Step | Concrete URL or field |
+|---|---|
+| Discover the catalog | `GET https://api.nuget.org/v3/index.json` → `resources[]` entry with `@type: Catalog/3.0.0`. |
+| Read page summaries | `GET https://api.nuget.org/v3/catalog0/index.json` → `items[].@id`. |
+| Read leaf summaries | Follow a page URL, for example `https://api.nuget.org/v3/catalog0/page8600.json` → its `items[]`. |
+| Locate the individual leaf document | A leaf summary's `@id`, for example `https://api.nuget.org/v3/catalog0/data/2019.07.11.01.00.43/amazon.cdk.aws.kinesisfirehose.0.12.0.json`. **The mirror does not fetch this URL.** |
+| Fetch current metadata instead | Deduplicate the summaries' `nuget:id`, then fetch `https://api.nuget.org/v3/registration5-gz-semver2/<lowercase-id>/index.json` through BaGet and follow linked registration pages. |
+
+The concrete page/leaf examples were checked on 2026-11-27; runtime URLs come from
+the responses. The producer reads the summaries' `commitTimeStamp` for filtering,
+and the mapper uses `nuget:id` (`CatalogLeafItem.PackageId`), not the version or
+leaf document body. The upstream maximum comes from a separate cursor request:
+`https://api.nuget.org/v3/registration5-semver1/cursor.json`, selected through the
+unversioned registration resource rather than BaGet's preferred metadata resource.
+Whether that cursor tracks the freshness of the separate metadata resource is
+unverified; the code does not compare them.
+See the canonical [API discovery and leaf-location trace](DESIGN.md#nuget-api-discovery-and-catalog-leaf-locations)
+for resource-selection source, JSON fields, and the complete read path.
+([MirrorService.cs:106-127](../src/nuget-mirror/MirrorService.cs#L106-L127),
+[PackageMetadataCursor.cs:14-52](../src/nuget-mirror/PackageMetadataCursor.cs#L14-L52),
+[PackageMetadataWorker.cs:185-216](../src/nuget-mirror/PackageMetadataWorker.cs#L185-L216))
+
 ## One poll cycle
 
 ```mermaid
@@ -46,14 +80,14 @@ flowchart TD
     Equal -- Yes --> NoWork[Log no pending work]
     Equal -- No --> Pipeline[Start producer, mapper, and metadata workers]
 
-    Pipeline --> Producer[Catalog producer task]
+    Pipeline --> Producer["Read catalog index and selected pages"]
     Pipeline --> Mapper[Deduplicate package IDs within the cycle]
     Pipeline --> Workers[Metadata consumer tasks]
     Producer -->|Leaves| LeafChannel[Bounded leaf channel]
     LeafChannel --> Mapper
     Mapper -->|Package IDs| IdChannel[Bounded package-ID channel]
     IdChannel --> Workers
-    Workers --> Validate[Validate ID and canonical output path]
+    Workers --> Validate["Validate ID and normalized full output path"]
     Validate -->|Invalid| Skip[Warn and skip ID]
     Validate -->|Valid| Fetch[Fetch and inline registration metadata]
     Fetch --> Write[Create or replace lowercase JSON file]
@@ -77,13 +111,16 @@ flowchart TD
    returned by the prior cycle; edits to the cursor file while running are not
    reloaded. BaGet's missing/corrupt-file behavior is unverified.
    ([MirrorService.cs:40-43](../src/nuget-mirror/MirrorService.cs#L40-L43))
-2. It reads the upstream registration cursor. Equal cursors mean there is no work.
+2. It reads the upstream registration cursor. Equal cursors bypass the pipeline.
+   Unequal cursors do not guarantee eligible leaves: `minCursor > maxCursor` still
+   runs the pipeline, even though no leaf can satisfy its timestamp filter.
    ([MirrorService.cs:58-65](../src/nuget-mirror/MirrorService.cs#L58-L65))
 3. Otherwise it starts three concurrent stages: catalog producer, leaf-to-ID mapper,
    and package-metadata consumers.
    ([MirrorService.cs:67-91](../src/nuget-mirror/MirrorService.cs#L67-L91))
 4. The producer emits leaves in `(minCursor, maxCursor]` through a bounded
-   `1024`-item channel.
+   `1024`-item channel. These are summaries from each fetched catalog page's
+   `items[]`, not separately fetched catalog leaf documents.
    ([CatalogLeafItemProducer.cs:30-46](../src/nuget-mirror/CatalogLeafItemProducer.cs#L30-L46),
    [CatalogLeafItemProducer.cs:77-88](../src/nuget-mirror/CatalogLeafItemProducer.cs#L77-L88))
 5. The mapper deduplicates IDs case-insensitively for this cycle and feeds a bounded
@@ -129,8 +166,16 @@ flowchart TD
 - An empty page selection returns the current minimum cursor, so the cycle makes no
   cursor progress. This includes `MaxPages` values of zero or less. For a nonempty
   selection, the saved cursor is the final selected page timestamp, not clamped to
-  the upstream maximum; whether it can exceed that maximum depends on unverified
-  BaGet page selection.
+  the upstream maximum. The pinned BaGet version includes the first page beyond
+  that maximum, when present; if `MaxPages` does not remove it and the cycle commits,
+  excluded leaves in `(maxCursor, saved cursor]` are skipped by subsequent forward
+  polls. Their package metadata may remain stale or missing until a later processed
+  leaf for the same package ID triggers a refresh or a replay from an earlier cursor
+  successfully processes that ID. Restarting alone reloads the committed cursor;
+  it does not rewind it. When `minCursor > maxCursor`, a page newer than the minimum
+  can be selected and committed with every leaf filtered out. Subsequent cycles can
+  repeat this zero-leaf cursor advancement as the catalog gains newer timestamps
+  while the registration cursor remains behind.
 - Uncaught failures such as cursor read/write errors can end the poll task. After
   channel-producing stages fault, peer stages may remain blocked; cancellation
   cannot release the mapper's tokenless fallback write. Host/process behavior is
@@ -145,7 +190,8 @@ and [Current-state cautions](DESIGN.md#current-state-cautions).
 ## Evidence boundary
 
 This workflow describes repository-observed behavior at the baseline shown above.
-BaGet `FileCursor` internals, `GetPagesInBounds` ordering, registration-model
+BaGet `FileCursor` internals, whether the unversioned registration cursor tracks
+the distinct metadata resource's freshness, registration-model
 serialization details, System.CommandLine parser behavior, generic-host fault and
 shutdown behavior, and the nuget.org cursor value format were not verified from
 their external implementations. The host content root used to find the copied

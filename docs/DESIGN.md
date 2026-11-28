@@ -4,7 +4,7 @@
 |---|---|
 | Document set | NuGet Mirror architecture documentation |
 | Status | Ready for review |
-| Revision | 4 |
+| Revision | 6 |
 | Revision date | 2026-11-27 |
 | Inspected source baseline | `2d7bb4546c0b1b5cfafcbdf1cf1792d8a3a2408a` |
 
@@ -82,13 +82,22 @@ delivery schedule, or treat observed behavior as approved future design.
 > [MirrorService.cs:110-123](../src/nuget-mirror/MirrorService.cs#L110-L123),
 > [PackageMetadataWorker.cs:58-66](../src/nuget-mirror/PackageMetadataWorker.cs#L58-L66))
 
-> **Cursor bounds have edge cases:** the producer filters leaves through `maxCursor`
-> but returns the last selected page timestamp without capping it to `maxCursor`.
-> Whether that page can extend past the upper bound depends on unverified BaGet page
-> selection. If no pages remain after selection or `MaxPages` truncation, the producer
-> returns `minCursor`; `MaxPages` at or below zero therefore makes no cursor progress.
+> **The saved cursor can skip unprocessed leaves:** BaGet's pinned page-selection
+> implementation sorts pages and includes the first page past `maxCursor`, when one
+> exists. Unless `MaxPages` removes that page, the producer filters out its leaves above
+> `maxCursor` but saves its later page timestamp. Once that cursor is committed,
+> excluded leaves with timestamps in `(maxCursor, saved cursor]` will not be
+> processed by later forward polls. Their package metadata may remain stale or
+> missing until a later processed leaf for the same package ID triggers a refresh
+> or a replay from an earlier cursor successfully processes that ID. A restart
+> alone reloads the committed cursor; it does not rewind it. If a later cycle has
+> `minCursor > maxCursor`, it still runs: a page newer than the minimum can advance
+> the cursor with every leaf filtered out. This can repeat while newer catalog pages
+> remain ahead of the registration cursor. An empty selection returns `minCursor`;
+> `MaxPages` at or below zero therefore makes no cursor progress.
 > ([CatalogLeafItemProducer.cs:40-53](../src/nuget-mirror/CatalogLeafItemProducer.cs#L40-L53),
-> [CatalogLeafItemProducer.cs:77-109](../src/nuget-mirror/CatalogLeafItemProducer.cs#L77-L109))
+> [CatalogLeafItemProducer.cs:77-109](../src/nuget-mirror/CatalogLeafItemProducer.cs#L77-L109),
+> [BaGet page selection, v0.3.0-preview4](https://github.com/loic-sharma/BaGet/blob/v0.3.0-preview4/src/BaGet.Protocol/Extensions/CatalogModelExtensions.cs#L71-L97))
 
 ## System context and boundaries
 
@@ -101,32 +110,107 @@ background service.
 [Program.cs:103](../src/nuget-mirror/Program.cs#L103))
 
 ```mermaid
-flowchart LR
-    Operator[Operator] --> CLI[nuget-mirror CLI]
-    CLI --> Host[Generic Host]
-    Host --> Service[MirrorService]
-
-    Service -->|Reads| LocalCursor[Local FileCursor]
-    Service --> ParentCursor[PackageMetadataCursor]
-    ParentCursor --> NuGetCursor[nuget.org registration cursor]
-
-    Service --> Producer[CatalogLeafItemProducer]
-    Producer --> NuGetCatalog[nuget.org catalog]
-    Producer --> LeafChannel[Leaf channel]
-    LeafChannel --> Mapper[Leaf-to-ID mapper]
-    Mapper --> IdChannel[Package-ID channel]
-    IdChannel --> Workers[PackageMetadataWorker consumers]
-    Workers --> NuGetMetadata[nuget.org registration metadata]
-    Workers --> MetadataFiles[metadata/*.json]
-
-    Service -->|Writes| LocalCursor
+flowchart TD
+    CLI["CLI and Generic Host"] --> Service["MirrorService"]
+    Service -->|Read and commit| LocalCursor["Local cursor.json"]
+    Service -->|Read maximum| ParentCursor["PackageMetadataCursor"]
+    ParentCursor -->|GET cursor| API["NuGet V3 endpoints"]
+    Service -->|Start pipeline| Producer["Catalog producer"]
+    Producer -->|GET index and pages| API
+    Producer --> LeafChannel["Bounded leaf channel"]
+    LeafChannel --> Mapper["Deduplicate package IDs"]
+    Mapper --> IdChannel["Bounded package-ID channel"]
+    IdChannel --> Workers["Metadata consumers"]
+    Workers -->|GET registration metadata| API
+    Workers -->|Write| MetadataFiles["Local metadata JSON files"]
 ```
 
 NuGet protocol operations are provided by `BaGet.Protocol` version
 `0.3.0-preview4`; the repository does not contain that dependency's implementation.
 ([nuget-mirror.csproj:11-18](../src/nuget-mirror/nuget-mirror.csproj#L11-L18))
-Claims about BaGet serialization, atomicity, page ordering, or protocol-model details
-are therefore limited to how this repository calls those APIs.
+The endpoint discovery, HTTP client, and page-selection implementations at that
+dependency tag were inspected for the API trace below. Other external behavior
+remains bounded by the [evidence limits](#evidence-limitations-and-source-reading-order).
+
+### NuGet API discovery and catalog leaf locations
+
+`https://api.nuget.org/v3/index.json` is a **service directory**, not a catalog page
+or a list of leaves. `Program` supplies that URL to `NuGetClientFactory`. On its first
+client operation, BaGet fetches the service index, selects resource URLs from
+`resources[]`, and caches the resulting clients and index for that factory without
+refreshing them. `PackageMetadataCursor` also caches its discovered cursor URL.
+An endpoint remap is not discovered by these instances until they are recreated,
+such as by restarting the process.
+([Program.cs:79-87](../src/nuget-mirror/Program.cs#L79-L87),
+[BaGet factory, v0.3.0-preview4](https://github.com/loic-sharma/BaGet/blob/v0.3.0-preview4/src/BaGet.Protocol/NuGetClientFactory.cs#L145-L198),
+[PackageMetadataCursor.cs:34-47](../src/nuget-mirror/PackageMetadataCursor.cs#L34-L47),
+[NuGet service-index contract](https://learn.microsoft.com/nuget/api/service-index))
+
+The following URLs and JSON fields were checked against nuget.org on 2026-11-27.
+The page and leaf are concrete examples, not fixed inputs: the mirror follows the
+URLs returned by each response rather than constructing catalog page or leaf paths.
+
+| Resource | URL or discovery rule | What the mirror reads |
+|---|---|---|
+| Service index | `GET https://api.nuget.org/v3/index.json` | `resources[].@type` and `resources[].@id`. |
+| Catalog index | Resource type `Catalog/3.0.0` currently points to `https://api.nuget.org/v3/catalog0/index.json`. | `GetIndexAsync` reads its `items[]`: page URLs (`@id`), page commit timestamps, and counts. |
+| Catalog page | `GetPageAsync(pageItem.CatalogPageUrl)` follows an index item's `@id`, for example `https://api.nuget.org/v3/catalog0/page8600.json`. | The page's `items[]` contains leaf summaries, including `@id`, `@type`, `commitTimeStamp`, `nuget:id`, and `nuget:version`. |
+| Individual catalog leaf | A page item's `@id`, for example `https://api.nuget.org/v3/catalog0/data/2019.07.11.01.00.43/amazon.cdk.aws.kinesisfirehose.0.12.0.json`. | **Not fetched by this mirror.** The producer passes the summary already present in the page to the leaf channel. |
+| Registration index | BaGet prefers `RegistrationsBaseUrl/3.6.0`, currently `https://api.nuget.org/v3/registration5-gz-semver2/`, then appends `<lowercase-id>/index.json`. | Workers fetch current package metadata, not the catalog leaf's historical details. Linked registration pages are fetched separately. |
+| Upstream registration cursor | `PackageMetadataCursor` explicitly selects unversioned `RegistrationsBaseUrl`, currently `https://api.nuget.org/v3/registration5-semver1/`, then appends `cursor.json`. | Its JSON `value` supplies `maxCursor`. This is a different resource selection from the worker's registration base. |
+
+Endpoint and field evidence:
+[live service index](https://api.nuget.org/v3/index.json),
+[live catalog index](https://api.nuget.org/v3/catalog0/index.json),
+[example catalog page](https://api.nuget.org/v3/catalog0/page8600.json),
+[NuGet catalog contract](https://learn.microsoft.com/nuget/api/catalog-resource),
+[BaGet resource selection](https://github.com/loic-sharma/BaGet/blob/v0.3.0-preview4/src/BaGet.Protocol/Extensions/ServiceIndexModelExtensions.cs#L22-L68),
+[BaGet catalog HTTP reads](https://github.com/loic-sharma/BaGet/blob/v0.3.0-preview4/src/BaGet.Protocol/Catalog/RawCatalogClient.cs#L20-L30),
+[BaGet registration HTTP reads](https://github.com/loic-sharma/BaGet/blob/v0.3.0-preview4/src/BaGet.Protocol/PackageMetadata/RawPackageMetadataClient.cs#L28-L52),
+[PackageMetadataCursor.cs:14-52](../src/nuget-mirror/PackageMetadataCursor.cs#L14-L52).
+
+The code uses the unversioned registration cursor as the upper bound for processing
+changes whose metadata is fetched from the preferred, versioned registration
+resource. Whether the cursor accurately tracks that separate resource's freshness
+is unverified; the code does not compare the two.
+
+The read path is:
+
+```mermaid
+flowchart TD
+    ServiceIndex["Service index: resources"] -->|Catalog resource URL| CatalogIndex["Catalog index: page summaries"]
+    CatalogIndex -->|Selected page URLs| Pages["GET catalog pages"]
+    Pages --> Summaries["Read items: leaf summaries"]
+    Summaries --> Filter["Filter leaf commit timestamp"]
+    LocalCursor["Local cursor"] -->|Minimum| Filter
+    RegistrationCursor["Registration cursor"] -->|Maximum| Filter
+    Filter --> Channel["Emit leaf summaries"]
+    Channel --> IDs["Deduplicate package IDs"]
+    ServiceIndex -->|Registration resource URL| Registration["GET package registration index"]
+    IDs --> Registration
+    Registration --> Files["Write current metadata JSON"]
+    Summaries -. URL present but not fetched .-> Leaf["Individual catalog leaf document"]
+```
+
+BaGet deserializes an index item's `@id` into `CatalogPageItem.CatalogPageUrl`.
+For a page item, it maps `@id` to `CatalogLeafItem.CatalogLeafUrl`,
+`commitTimeStamp` to `CommitTimestamp`, `nuget:id` to `PackageId`, and
+`nuget:version` to `PackageVersion` using JSON property attributes.
+([BaGet page-summary model](https://github.com/loic-sharma/BaGet/blob/v0.3.0-preview4/src/BaGet.Protocol/Models/CatalogPageItem.cs#L14-L32),
+[BaGet leaf-summary model](https://github.com/loic-sharma/BaGet/blob/v0.3.0-preview4/src/BaGet.Protocol/Models/CatalogLeafItem.cs#L14-L45))
+
+In code, `CreateCatalogClient` and `GetIndexAsync` run at the beginning of
+`ProduceAsync`. Selected pages are fetched by concurrent workers. Each worker walks
+`page.Items`, keeps only `minCursor < CommitTimestamp <= maxCursor`, and writes those
+`CatalogLeafItem` summaries to the bounded channel. The mapper uses only
+`leaf.PackageId`; it does not branch on leaf type or fetch the leaf's `@id`. The
+metadata worker subsequently fetches the package's registration index and any
+linked registration pages. No catalog-leaf GET or package-binary download is part
+of this flow.
+([CatalogLeafItemProducer.cs:36-46](../src/nuget-mirror/CatalogLeafItemProducer.cs#L36-L46),
+[CatalogLeafItemProducer.cs:74-88](../src/nuget-mirror/CatalogLeafItemProducer.cs#L74-L88),
+[MirrorService.cs:106-127](../src/nuget-mirror/MirrorService.cs#L106-L127),
+[PackageMetadataWorker.cs:185-216](../src/nuget-mirror/PackageMetadataWorker.cs#L185-L216))
 
 ## Component responsibilities
 
@@ -250,14 +334,31 @@ minCursor < leaf.CommitTimestamp <= maxCursor
 
 On normal completion, the producer returns `pages.Last().CommitTimestamp`.
 ([CatalogLeafItemProducer.cs:103-109](../src/nuget-mirror/CatalogLeafItemProducer.cs#L103-L109))
-The chronological ordering guarantee of `GetPagesInBounds` belongs to BaGet and was
-not verified from this repository.
+BaGet `0.3.0-preview4` selects candidates with page timestamp strictly greater than
+`minCursor`, sorts them by commit timestamp, and yields pages through the first
+whose timestamp is strictly greater than `maxCursor`, when such a page exists.
+([BaGet page selection](https://github.com/loic-sharma/BaGet/blob/v0.3.0-preview4/src/BaGet.Protocol/Extensions/CatalogModelExtensions.cs#L71-L97))
 
-The returned cursor is not capped to `maxCursor`. If BaGet's page selection includes
-a page whose commit timestamp is greater than `maxCursor`, that timestamp is saved
-and becomes the next minimum; leaves between the requested maximum and that page
-timestamp could then be skipped. This is a conditional risk because BaGet's page
-selection behavior was not verified.
+The returned cursor is not capped to `maxCursor`. If the crossing page remains
+after `MaxPages` truncation, its timestamp is saved and becomes the next minimum,
+although the producer excluded its leaves above the requested maximum. Once the
+cursor is committed, excluded leaves with timestamps in `(maxCursor, saved cursor]`
+are skipped by subsequent forward polls. Metadata for their package IDs may remain
+stale or missing until a later processed leaf for the same package ID triggers a
+refresh or a replay from an earlier cursor successfully processes that ID. Restarting
+alone reloads the committed cursor; it does not rewind it. This is a mismatch
+between the leaf filtering and cursor advancement, not an unverified ordering guarantee.
+
+Only equality bypasses the pipeline; `minCursor > maxCursor` does not. In that state,
+if any catalog page is newer than the minimum and `MaxPages` permits it, BaGet
+selects the first such page and stops because it already exceeds the maximum.
+No leaf can satisfy `(minCursor, maxCursor]`, but the producer still returns that
+page's timestamp and the service can commit it. This can recur as the catalog gains
+newer pages or the open page receives a newer timestamp, advancing the local cursor
+without processing leaves while the registration cursor remains behind.
+([MirrorService.cs:58-65](../src/nuget-mirror/MirrorService.cs#L58-L65),
+[CatalogLeafItemProducer.cs:77-109](../src/nuget-mirror/CatalogLeafItemProducer.cs#L77-L109),
+[BaGet page selection](https://github.com/loic-sharma/BaGet/blob/v0.3.0-preview4/src/BaGet.Protocol/Extensions/CatalogModelExtensions.cs#L71-L97))
 
 If no pages remain after selection, or `MaxPages` truncates the list to zero pages,
 the producer completes the leaf channel and returns `minCursor`. The cycle therefore
@@ -305,11 +406,17 @@ Validation happens before registration metadata is requested:
 - IDs must be nonempty and no longer than `100` UTF-16 code units.
 - IDs must not contain control characters below U+0020 or `"<>|:*?\/`.
 - The lowercased filename plus `.json` must not exceed `255` UTF-8 bytes.
-- The canonical output path must remain below the canonical metadata directory.
+- The normalized full output path must begin with the normalized metadata directory
+  and a directory separator, using the platform-specific comparison.
 
 ([PackageMetadataWorker.cs:19-22](../src/nuget-mirror/PackageMetadataWorker.cs#L19-L22),
+[PackageMetadataWorker.cs:44-49](../src/nuget-mirror/PackageMetadataWorker.cs#L44-L49),
 [PackageMetadataWorker.cs:66-115](../src/nuget-mirror/PackageMetadataWorker.cs#L66-L115),
 [PackageMetadataWorker.cs:150-183](../src/nuget-mirror/PackageMetadataWorker.cs#L150-L183))
+
+The `Path.GetFullPath` and prefix check is lexical: it does not resolve or reject
+symbolic links or junctions, including an existing linked output file. It does not
+establish that filesystem targets stay within the metadata directory.
 
 Rejected IDs are logged with a reason. The logged ID is truncated to `100` UTF-16
 code units and JSON-escaped before interpolation.
@@ -422,7 +529,8 @@ author these documents.
 External behavior not verified from source includes:
 
 - BaGet `FileCursor` format, write atomicity, and error handling.
-- Ordering guarantees of `GetPagesInBounds`.
+- Whether the unversioned registration cursor tracks the freshness of the distinct
+  versioned registration resource used for metadata.
 - NuGet registration model serialization details beyond repository usage.
 - System.CommandLine parser behavior and generic-host configuration precedence.
 - How the generic host handles a faulted hosted service and its stop/shutdown behavior.
