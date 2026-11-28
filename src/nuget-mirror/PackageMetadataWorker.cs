@@ -36,7 +36,14 @@ namespace Mirror
             CancellationToken cancellationToken)
         {
             var client = _factory.CreatePackageMetadataClient();
-            var metadataPath = Path.Combine(_options.Value.IndexPath, "metadata");
+            var metadataPath = Path.GetFullPath(Path.Combine(_options.Value.IndexPath, "metadata"));
+            var metadataPathPrefix = metadataPath.TrimEnd(
+                Path.DirectorySeparatorChar,
+                Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            var pathComparison = Path.DirectorySeparatorChar == '\\'
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            var invalidFileNameChars = Path.GetInvalidFileNameChars();
 
             _logger.LogInformation(
                 "Indexing package metadata to path {MetadataPath} using {ConsumerWorkers} workers...",
@@ -55,14 +62,29 @@ namespace Mirror
                     {
                         while (packageIdReader.TryRead(out var packageId))
                         {
+                            if (string.IsNullOrEmpty(packageId)
+                                || packageId.IndexOfAny(invalidFileNameChars) >= 0
+                                || packageId.Contains('/')
+                                || packageId.Contains('\\'))
+                            {
+                                _logger.LogWarning("Skipping a package ID with unsafe filename characters.");
+                                continue;
+                            }
+
+                            var path = Path.GetFullPath(
+                                Path.Combine(metadataPath, packageId.ToLowerInvariant() + ".json"));
+                            if (!path.StartsWith(metadataPathPrefix, pathComparison))
+                            {
+                                _logger.LogWarning("Skipping a package ID that resolves outside the metadata path.");
+                                continue;
+                            }
+
                             var done = false;
                             while (!done)
                             {
                                 try
                                 {
                                     _logger.LogDebug("Processing package {PackageId}...", packageId);
-
-                                    var path = Path.Combine(metadataPath, packageId.ToLowerInvariant() + ".json");
 
                                     var index = await GetInlinedRegistrationIndexOrNullAsync(client, packageId, cancellationToken);
 
